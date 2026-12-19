@@ -68,6 +68,7 @@ fun HomeScreen(
     onHistory: () -> Unit,
     onEnvCheck: () -> Unit,
     onTransfer: () -> Unit,
+    onOverlay: () -> Unit,
 ) {
     val chains by ChainStore.chains.collectAsStateWithLifecycle()
     val loaded by ChainStore.loaded.collectAsStateWithLifecycle()
@@ -86,6 +87,11 @@ fun HomeScreen(
                         Icon(Icons.Default.MoreVert, contentDescription = "更多")
                     }
                     DropdownMenu(expanded = overflow, onDismissRequest = { overflow = false }) {
+                        DropdownMenuItem(
+                            text = { Text("悬浮入口") },
+                            leadingIcon = { Icon(Icons.Default.Settings, null) },
+                            onClick = { overflow = false; onOverlay() },
+                        )
                         DropdownMenuItem(
                             text = { Text("导入与导出") },
                             leadingIcon = { Icon(Icons.Default.Share, null) },
