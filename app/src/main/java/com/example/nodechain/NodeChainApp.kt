@@ -16,6 +16,7 @@ import com.example.nodechain.ui.history.HistoryScreen
 import com.example.nodechain.ui.home.HomeScreen
 import com.example.nodechain.ui.transfer.ImportExportScreen
 import com.example.nodechain.ui.run.RunScreen
+import com.example.nodechain.ui.overlay.OverlaySettingsScreen
 
 class NodeChainApplication : Application() {
     override fun onCreate() {
@@ -29,6 +30,7 @@ private object Routes {
     const val HISTORY = "history"
     const val ENV = "env"
     const val TRANSFER = "transfer"
+    const val OVERLAY = "overlay"
     const val EDITOR = "editor/{chainId}"
     const val NODE = "node/{chainId}/{nodeId}/{depth}"
     const val RUN = "run/{chainId}"
@@ -53,6 +55,7 @@ fun NodeChainApp() {
                 onHistory = { nav.navigate(Routes.HISTORY) },
                 onEnvCheck = { nav.navigate(Routes.ENV) },
                 onTransfer = { nav.navigate(Routes.TRANSFER) },
+                onOverlay = { nav.navigate(Routes.OVERLAY) },
             )
         }
 
@@ -116,5 +119,6 @@ fun NodeChainApp() {
         composable(Routes.TRANSFER) {
             ImportExportScreen(onBack = { nav.popBackStack() })
         }
+        composable(Routes.OVERLAY) { OverlaySettingsScreen(onBack = { nav.popBackStack() }) }
     }
 }
