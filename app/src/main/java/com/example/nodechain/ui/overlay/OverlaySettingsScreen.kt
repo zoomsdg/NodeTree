@@ -30,7 +30,8 @@ fun OverlaySettingsScreen(onBack: () -> Unit) {
     val chains by ChainStore.chains.collectAsStateWithLifecycle()
     val apps = remember { context.packageManager.getInstalledApplications(0).filter { it.packageName != context.packageName && it.enabled }.map { AppChoice(it.loadLabel(context.packageManager).toString(), it.packageName) }.filter { it.label.isNotBlank() }.distinctBy { it.packageName }.sortedBy { it.label.lowercase() } }
     var selectedApps by remember { mutableStateOf(OverlayPrefs.targets(context)) }
-    var selectedChain by remember { mutableStateOf(OverlayPrefs.chainId(context)) }
+    var savedIds by remember { mutableStateOf(OverlayPrefs.chainIds(context)) }
+    var ids by remember { mutableStateOf(savedIds) }
     var enabled by remember { mutableStateOf(OverlayPrefs.enabled(context)) }
     val running by OverlayMonitorService.running.collectAsStateWithLifecycle()
     val failure by OverlayMonitorService.failure.collectAsStateWithLifecycle()
@@ -67,13 +68,32 @@ fun OverlaySettingsScreen(onBack: () -> Unit) {
                 }
             }
             Text(selectedApps.mapNotNull { p -> apps.firstOrNull { it.packageName == p }?.label }.joinToString("、").ifBlank { "尚未选择目标软件" }, style = MaterialTheme.typography.bodyMedium)
-            Box {
-                OutlinedButton(onClick = { chainMenu = true }, Modifier.fillMaxWidth()) { Text(chains.firstOrNull { it.id == selectedChain }?.title ?: "选择节点链") }
-                DropdownMenu(chainMenu, { chainMenu = false }) { chains.forEach { chain -> DropdownMenuItem(text = { Text(chain.title) }, onClick = { selectedChain = chain.id; chainMenu = false }) } }
+            Text("节点链入口（${ids.size}/2）", style = MaterialTheme.typography.titleMedium)
+            ids.forEachIndexed { index, id ->
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    val name = chains.find { it.id == id }?.title?.ifBlank { "未命名节点链" } ?: "节点链已删除"
+                    Text("${index + 1}. $name", Modifier.weight(1f))
+                    TextButton(onClick = { ids = ids - id }) { Text("移除") }
+                }
             }
+            if (ids.size < 2) {
+                val available = chains.filter { it.id !in ids }
+                Box {
+                    OutlinedButton({ chainMenu = true }, Modifier.fillMaxWidth(), enabled = available.isNotEmpty()) {
+                        Text(if (available.isEmpty()) "没有更多节点链" else "添加节点链入口")
+                    }
+                    DropdownMenu(chainMenu, { chainMenu = false }) {
+                        available.forEach { chain ->
+                            DropdownMenuItem(text = { Text(chain.title.ifBlank { "未命名节点链" }) },
+                                onClick = { ids = ids + chain.id; chainMenu = false })
+                        }
+                    }
+                }
+            }
+            Text("移除仅影响入口，保留节点链和历史。保存后生效。", style = MaterialTheme.typography.bodySmall)
             val ready = draw && usage
             val changed = selectedApps != OverlayPrefs.targets(context) ||
-                selectedChain != OverlayPrefs.chainId(context)
+                ids != savedIds
             Text(when {
                 !enabled -> "已停用"
                 !ready -> "监测暂停，请补齐下方权限"
@@ -82,16 +102,23 @@ fun OverlaySettingsScreen(onBack: () -> Unit) {
                 else -> "服务尚未运行"
             }, color = MaterialTheme.colorScheme.primary)
             Button(onClick = {
-                OverlayPrefs.save(context, selectedApps, selectedChain, true)
-                enabled = true
-                OverlayMonitorService.ensureStarted(context)
-            }, Modifier.fillMaxWidth(), enabled = ready && selectedApps.isNotEmpty() &&
-                chains.any { it.id == selectedChain } && (!enabled || !running || changed)) {
-                Text(if (enabled && running) "保存修改" else "保存并启用")
+                enabled = ids.isNotEmpty()
+                OverlayPrefs.save(context, selectedApps, ids, enabled)
+                savedIds = ids
+                if (enabled) OverlayMonitorService.ensureStarted(context)
+                else context.stopService(Intent(context, OverlayMonitorService::class.java))
+            }, Modifier.fillMaxWidth(), enabled = if (ids.isEmpty()) savedIds.isNotEmpty()
+                else ready && selectedApps.isNotEmpty() && ids.all { id -> chains.any { it.id == id } } &&
+                    (!enabled || !running || changed)) {
+                Text(when {
+                    ids.isEmpty() && savedIds.isNotEmpty() -> "清空入口并停用"
+                    enabled && running -> "保存修改"
+                    else -> "保存并启用"
+                })
             }
             if (enabled) {
                 OutlinedButton(onClick = {
-                    OverlayPrefs.save(context, OverlayPrefs.targets(context), OverlayPrefs.chainId(context), false)
+                    OverlayPrefs.save(context, OverlayPrefs.targets(context), savedIds, false)
                     enabled = false
                     context.stopService(Intent(context, OverlayMonitorService::class.java))
                 }, Modifier.fillMaxWidth()) { Text("停用悬浮入口") }

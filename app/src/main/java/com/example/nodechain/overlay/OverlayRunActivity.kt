@@ -8,6 +8,21 @@ import com.example.nodechain.ui.run.RunScreen
 import com.example.nodechain.ui.theme.NodeChainTheme
 
 class OverlayRunActivity : ComponentActivity() {
+    companion object {
+        private var started = 0
+        val visible get() = started > 0
+    }
+
+    override fun onStart() {
+        super.onStart()
+        started++
+    }
+
+    override fun onStop() {
+        started--
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // 启动边界只是建议。系统按全屏启动时，不占用原应用的屏幕。
