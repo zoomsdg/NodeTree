@@ -1,7 +1,7 @@
 package com.example.nodechain
 
 import android.os.Bundle
-import android.content.Intent
+import com.example.nodechain.overlay.OverlayMonitorService
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -21,8 +21,10 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        if (android.provider.Settings.canDrawOverlays(this)) {
-            startService(Intent(this, com.example.nodechain.overlay.OverlayMonitorService::class.java))
-        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        OverlayMonitorService.ensureStarted(this)
     }
 }

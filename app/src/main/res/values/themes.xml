@@ -2,4 +2,7 @@
 <resources>
     <!-- 直接继承平台主题，不引 AppCompat，保持依赖最小 -->
     <style name="Theme.NodeChain" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.NodeChain.OverlayLaunch" parent="Theme.NodeChain">
+        <item name="android:windowDisablePreview">true</item>
+    </style>
 </resources>
