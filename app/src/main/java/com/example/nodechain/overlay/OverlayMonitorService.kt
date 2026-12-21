@@ -5,6 +5,9 @@ import android.app.usage.UsageStatsManager
 import android.content.*
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.content.res.Configuration
+import android.text.TextUtils
 import android.net.Uri
 import kotlinx.coroutines.flow.MutableStateFlow
 import android.os.*
@@ -13,11 +16,23 @@ import android.view.*
 import android.util.Log
 import android.widget.TextView
 import com.example.nodechain.data.ChainStore
+import kotlin.math.roundToInt
 
 class OverlayMonitorService : Service() {
     private val channelId = "overlay_monitor"
     private val handler = Handler(Looper.getMainLooper())
     private var bubble: View? = null
+    private val overlayContext by lazy {
+        val display = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
+        createWindowContext(requireNotNull(display), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+    }
+    private val windows by lazy { overlayContext.getSystemService(WindowManager::class.java) }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // 下次检查前台应用时，按新屏幕可用区域恢复相对位置。
+        removeBubble()
+    }
     companion object {
         // 非公开、可被系统忽略的启动提示。荣耀的模式编号依赖固件。
         private const val WINDOW_MODE = "android.activity.windowingMode"
@@ -120,9 +135,26 @@ class OverlayMonitorService : Service() {
         if (current == null) current = usage.queryUsageStats(UsageStatsManager.INTERVAL_DAILY, end - 60_000, end).maxByOrNull { it.lastTimeUsed }?.packageName
         if (current != null && current in targets) showBubble() else removeBubble()
     }
-    private fun showBubble() { if (bubble != null) return
+    private fun showBubble() {
+        if (bubble != null) return
+        val metrics = windows.currentWindowMetrics
+        val types = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+        val insets = metrics.windowInsets.getInsetsIgnoringVisibility(types)
+        val width = metrics.bounds.width() - insets.left - insets.right
+        val height = metrics.bounds.height() - insets.top - insets.bottom
+        if (width <= 0 || height <= 0) return
+        val dp = resources.displayMetrics.density
         val chain = OverlayPrefs.chainId(this)?.let { ChainStore.chain(it) }
-        val view = TextView(this).apply { text = "⛓ ${chain?.title ?: "节点链"}"; setTextColor(Color.WHITE); setBackgroundColor(0xff6750a4.toInt()); setPadding(28, 18, 28, 18)
+        val view = TextView(overlayContext).apply {
+            text = "⛓ ${chain?.title ?: "节点链"}"
+            setTextColor(Color.WHITE)
+            setBackgroundColor(0xff6750a4.toInt())
+            setPadding((10 * dp).roundToInt(), 0, (10 * dp).roundToInt(), 0)
+            gravity = Gravity.CENTER
+            minimumHeight = (48 * dp).roundToInt()
+            maxWidth = (width * 0.7f).roundToInt()
+            setSingleLine()
+            ellipsize = TextUtils.TruncateAt.END
             setOnClickListener {
                 val service = this@OverlayMonitorService
                 val id = OverlayPrefs.chainId(service) ?: return@setOnClickListener
@@ -148,9 +180,68 @@ class OverlayMonitorService : Service() {
                 android.widget.Toast.makeText(service, "系统拒绝了小窗请求", android.widget.Toast.LENGTH_SHORT).show()
             }
         }
-        val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT, type, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.TOP or Gravity.END; y = 180 }
-        getSystemService(WINDOW_SERVICE).let { (it as WindowManager).addView(view, lp) }; bubble = view
+        view.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.AT_MOST))
+        val maxX = width - view.measuredWidth
+        val maxY = height - view.measuredHeight
+        val prefs = getSharedPreferences("overlay", MODE_PRIVATE)
+        val lp = WindowManager.LayoutParams(
+            view.measuredWidth, view.measuredHeight, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.LEFT
+            setFitInsetsTypes(types)
+            setFitInsetsIgnoringVisibility(true)
+            x = (prefs.getFloat("positionX", 1f) * maxX).roundToInt()
+            y = (prefs.getFloat("positionY", 0.08f) * maxY).roundToInt()
+        }
+        val slop = ViewConfiguration.get(view.context).scaledTouchSlop
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+        var dragging = false
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    startX = lp.x
+                    startY = lp.y
+                    dragging = false
+                }
+                MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (dx * dx + dy * dy > slop * slop) dragging = true
+                    if (dragging) {
+                        lp.x = (startX + dx).roundToInt().coerceIn(0, maxX)
+                        lp.y = (startY + dy).roundToInt().coerceIn(0, maxY)
+                        windows.updateViewLayout(v, lp)
+                        if (event.actionMasked == MotionEvent.ACTION_UP) {
+                            prefs.edit().apply {
+                                if (maxX > 0) putFloat("positionX", lp.x.toFloat() / maxX)
+                                if (maxY > 0) putFloat("positionY", lp.y.toFloat() / maxY)
+                            }.apply()
+                        }
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        v.performClick()
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    lp.x = startX
+                    lp.y = startY
+                    if (v.isAttachedToWindow) windows.updateViewLayout(v, lp)
+                }
+            }
+            true
+        }
+        windows.addView(view, lp)
+        bubble = view
     }
-    private fun removeBubble() { bubble?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) }; bubble = null }
+
+    private fun removeBubble() {
+        bubble?.let { windows.removeView(it) }
+        bubble = null
+    }
 }
