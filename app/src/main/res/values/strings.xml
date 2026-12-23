@@ -1,4 +1,5 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">节点链</string>
+    <string name="restore_monitor">恢复监测</string>
 </resources>

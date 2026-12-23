@@ -25,6 +25,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        com.example.nodechain.overlay.MonitorRecovery.sync(this)
         OverlayMonitorService.ensureStarted(this)
     }
 }

@@ -34,12 +34,19 @@ fun OverlaySettingsScreen(onBack: () -> Unit) {
     var ids by remember { mutableStateOf(savedIds) }
     var enabled by remember { mutableStateOf(OverlayPrefs.enabled(context)) }
     val running by OverlayMonitorService.running.collectAsStateWithLifecycle()
+    LaunchedEffect(running) { enabled = OverlayPrefs.enabled(context) }
+    var notifications by remember { mutableStateOf(false) }
+    val requestAlerts = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { notifications = it }
     val failure by OverlayMonitorService.failure.collectAsStateWithLifecycle()
     var draw by remember { mutableStateOf(false) }
     var usage by remember { mutableStateOf(false) }
     var exempt by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     LifecycleResumeEffect(Unit) {
+        enabled = OverlayPrefs.enabled(context)
+        notifications = context.getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled()
         draw = Settings.canDrawOverlays(context)
         usage = OverlayMonitorService.usageAllowed(context)
         exempt = context.getSystemService(PowerManager::class.java)
@@ -106,7 +113,6 @@ fun OverlaySettingsScreen(onBack: () -> Unit) {
                 OverlayPrefs.save(context, selectedApps, ids, enabled)
                 savedIds = ids
                 if (enabled) OverlayMonitorService.ensureStarted(context)
-                else context.stopService(Intent(context, OverlayMonitorService::class.java))
             }, Modifier.fillMaxWidth(), enabled = if (ids.isEmpty()) savedIds.isNotEmpty()
                 else ready && selectedApps.isNotEmpty() && ids.all { id -> chains.any { it.id == id } } &&
                     (!enabled || !running || changed)) {
@@ -120,7 +126,6 @@ fun OverlaySettingsScreen(onBack: () -> Unit) {
                 OutlinedButton(onClick = {
                     OverlayPrefs.save(context, OverlayPrefs.targets(context), savedIds, false)
                     enabled = false
-                    context.stopService(Intent(context, OverlayMonitorService::class.java))
                 }, Modifier.fillMaxWidth()) { Text("停用悬浮入口") }
             }
             HorizontalDivider()
@@ -131,6 +136,22 @@ fun OverlaySettingsScreen(onBack: () -> Unit) {
             Text(if (exempt) "已豁免电池优化" else "系统仍在优化电池。若监测经常中断，可将节点链设为不优化，耗电可能增加。")
             TextButton({ settings(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS) }) { Text("查看电池优化设置") }
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            Text("启用后开机自动检查，约每 1 小时自检一次，系统可能延迟执行。可在控制中心编辑面板添加「节点链监测」。")
+            if (!notifications) {
+                TextButton({
+                    if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        requestAlerts.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                    } else settings(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, true)
+                }) { Text("允许通知，接收监测恢复提醒") }
+            }
+            val history by OverlayMonitorService.history.collectAsStateWithLifecycle()
+            val events = history.ifEmpty {
+                context.getSharedPreferences("overlay", 0).getString("monitorHistory", "").orEmpty()
+            }
+            if (events.isNotEmpty()) {
+                Text("监测记录（最近 8 条）", style = MaterialTheme.typography.titleSmall)
+                Text(events, style = MaterialTheme.typography.bodySmall)
+            }
             lastExit?.let {
                 val reason = when (it.reason) {
                     ApplicationExitInfo.REASON_LOW_MEMORY -> "内存不足"

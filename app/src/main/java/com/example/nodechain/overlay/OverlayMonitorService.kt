@@ -43,11 +43,34 @@ class OverlayMonitorService : Service() {
         private const val HONOR_FREEFORM = 102
         val running = MutableStateFlow(false)
         val failure = MutableStateFlow<String?>(null)
+        val history = MutableStateFlow("")
+
+        internal fun record(context: Context, event: String) {
+            val prefs = context.getSharedPreferences("overlay", MODE_PRIVATE)
+            val time = java.text.SimpleDateFormat("MM-dd HH:mm:ss", java.util.Locale.ROOT)
+                .format(java.util.Date())
+            val lines = "$time  $event\n" + prefs.getString("monitorHistory", "").orEmpty()
+            history.value = lines.lineSequence().take(8).joinToString("\n").trimEnd()
+            prefs.edit().putString("monitorHistory", history.value).apply()
+        }
 
         fun usageAllowed(context: Context) =
             context.getSystemService(AppOpsManager::class.java).checkOpNoThrow(
                 AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), context.packageName
             ) == AppOpsManager.MODE_ALLOWED
+
+        fun restoreIfEnabled(context: Context) {
+            when {
+                !OverlayPrefs.enabled(context) -> record(context, "恢复检查 · 已主动停用，跳过")
+                !Settings.canDrawOverlays(context) -> record(context, "恢复检查 · 缺少悬浮窗权限")
+                !usageAllowed(context) -> record(context, "恢复检查 · 缺少使用情况访问权限")
+                running.value -> record(context, "恢复检查 · 服务已运行")
+                else -> {
+                    record(context, "恢复检查 · 请求启动服务")
+                    ensureStarted(context)
+                }
+            }
+        }
 
         fun ensureStarted(context: Context) {
             if (!OverlayPrefs.enabled(context) || running.value ||
@@ -57,32 +80,63 @@ class OverlayMonitorService : Service() {
                 context.startForegroundService(Intent(context, OverlayMonitorService::class.java))
             } catch (e: RuntimeException) {
                 failure.value = "启动失败，请检查后台运行限制并重试"
+                record(context, "启动失败 · ${e.javaClass.simpleName}")
                 Log.e("NodeChainOverlay", "Start failed", e)
+                MonitorRecovery.remind(context)
             }
         }
     }
 
     private val check = object : Runnable {
+        private var retries = 0
+        private var permissionMisses = 0
         override fun run() {
-            if (!OverlayPrefs.enabled(this@OverlayMonitorService) ||
-                !Settings.canDrawOverlays(this@OverlayMonitorService) ||
-                !usageAllowed(this@OverlayMonitorService)) {
+            val service = this@OverlayMonitorService
+            if (!OverlayPrefs.enabled(service)) {
                 stopSelf()
                 return
             }
             try {
+                if (!getSystemService(PowerManager::class.java).isInteractive ||
+                    getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
+                    removeBubble()
+                    lastQuery = 0L
+                    handler.postDelayed(this, 3000)
+                    return
+                }
+                if (!Settings.canDrawOverlays(service) || !usageAllowed(service)) {
+                    if (++permissionMisses >= 4) {
+                        record(service, "权限持续不可用，停止监测")
+                        MonitorRecovery.remind(service, true)
+                        stopSelf()
+                        return
+                    }
+                    removeBubble()
+                    if (permissionMisses == 1) record(service, "权限暂不可用，等待复查")
+                    handler.postDelayed(this, 5000)
+                    return
+                }
+                val restored = permissionMisses > 0
+                permissionMisses = 0
                 update()
+                if (retries > 0 || restored) record(service, "监测已恢复")
+                retries = 0
+                failure.value = null
                 handler.postDelayed(this, 1000)
             } catch (e: RuntimeException) {
-                failure.value = "监测中断，请检查权限后重试"
-                Log.e("NodeChainOverlay", "Monitor failed", e)
-                stopSelf()
+                if (retries++ == 0) {
+                    record(service, "监测异常 · ${e.javaClass.simpleName}，自动重试")
+                    Log.e("NodeChainOverlay", "Monitor failed", e)
+                }
+                removeBubble()
+                failure.value = "监测暂时中断，正在自动重试"
+                handler.postDelayed(this, 5000L * retries.coerceAtMost(6))
             }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!OverlayPrefs.enabled(this) || !Settings.canDrawOverlays(this) || !usageAllowed(this)) {
+        if (!OverlayPrefs.enabled(this)) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -98,11 +152,15 @@ class OverlayMonitorService : Service() {
             startForeground(1001, notification)
         } catch (e: RuntimeException) {
             failure.value = "系统拒绝运行前台服务，请检查后台运行限制"
+            record(this, "前台服务启动失败 · ${e.javaClass.simpleName}")
             Log.e("NodeChainOverlay", "Foreground failed", e)
+            MonitorRecovery.remind(this)
             stopSelf()
             return START_NOT_STICKY
         }
         running.value = true
+        MonitorRecovery.dismiss(this)
+        record(this, if (intent == null) "系统重建监测服务" else "应用启动监测服务")
         failure.value = null
         handler.removeCallbacks(check)
         handler.post(check)
@@ -110,6 +168,7 @@ class OverlayMonitorService : Service() {
     }
 
     override fun onDestroy() {
+        record(this, if (OverlayPrefs.enabled(this)) "服务销毁，开关仍开启" else "已主动停用")
         running.value = false
         handler.removeCallbacks(check)
         removeBubble()
@@ -123,11 +182,6 @@ class OverlayMonitorService : Service() {
     private var lastQuery = 0L
 
     private fun update() {
-        if (!getSystemService(PowerManager::class.java).isInteractive ||
-            getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
-            removeBubble()
-            return
-        }
         val targets = OverlayPrefs.targets(this)
         val usage = getSystemService(USAGE_STATS_SERVICE) as UsageStatsManager
         val end = System.currentTimeMillis()
@@ -138,7 +192,9 @@ class OverlayMonitorService : Service() {
         val event = UsageEvents.Event()
         while (events.hasNextEvent()) {
             events.getNextEvent(event)
-            if (event.packageName == packageName && event.className == OverlayRunActivity::class.java.name) continue
+            if (event.packageName == packageName &&
+                (event.className == OverlayRunActivity::class.java.name ||
+                    event.className == RestoreMonitorActivity::class.java.name)) continue
             if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
                 underlyingApp = event.packageName
             }
@@ -266,7 +322,7 @@ class OverlayMonitorService : Service() {
     }
 
     private fun removeBubble() {
-        bubble?.let { windows.removeView(it) }
+        bubble?.let { runCatching { windows.removeView(it) } }
         bubble = null
     }
 }

@@ -18,5 +18,6 @@ object OverlayPrefs {
         context.getSharedPreferences(FILE, 0).edit().putStringSet(TARGETS, targets)
             .putString(CHAIN, ids.firstOrNull()).putString(SECOND, ids.getOrNull(1))
             .putBoolean(ENABLED, enabled && ids.isNotEmpty()).apply()
+        MonitorRecovery.sync(context)
     }
 }
