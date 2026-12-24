@@ -14,7 +14,11 @@ import kotlinx.coroutines.*
 
 object MonitorRecovery {
     private const val JOB = 3100
+    private const val RETRY_JOB = 3102
     private const val INTERVAL_MS = 60 * 60_000L
+    private const val RETRY_DELAY_MS = 15_000L
+    private const val MAX_AUTO_RETRIES = 3
+    private const val RETRY_COUNT = "monitorRecoveryRetryCount"
     private const val ALERT = 3101
     private const val CHANNEL = "monitor_recovery"
 
@@ -22,6 +26,8 @@ object MonitorRecovery {
         val scheduler = context.getSystemService(JobScheduler::class.java)
         if (!OverlayPrefs.enabled(context)) {
             scheduler.cancel(JOB)
+            scheduler.cancel(RETRY_JOB)
+            context.getSharedPreferences("overlay", 0).edit().remove(RETRY_COUNT).apply()
             dismiss(context)
             context.stopService(Intent(context, OverlayMonitorService::class.java))
         } else if (scheduler.getPendingJob(JOB)?.intervalMillis != INTERVAL_MS) {
@@ -39,8 +45,37 @@ object MonitorRecovery {
         if (!Settings.canDrawOverlays(context) || !OverlayMonitorService.usageAllowed(context)) {
             remind(context, true)
         } else {
-            OverlayMonitorService.ensureStarted(context)
+            // JobService 处于后台时，系统可能暂时拒绝启动前台服务。先静默重试，
+            // 避免一次瞬时回收就把恢复责任交给用户点击通知。
+            OverlayMonitorService.ensureStarted(context, notifyOnFailure = false)
+            if (!OverlayMonitorService.running.value && OverlayMonitorService.failure.value != null) {
+                scheduleRetryOrRemind(context)
+            }
         }
+    }
+
+    private fun scheduleRetryOrRemind(context: Context) {
+        val prefs = context.getSharedPreferences("overlay", 0)
+        val count = prefs.getInt(RETRY_COUNT, 0) + 1
+        prefs.edit().putInt(RETRY_COUNT, count).apply()
+        if (count >= MAX_AUTO_RETRIES) {
+            remind(context)
+            return
+        }
+        val scheduler = context.getSystemService(JobScheduler::class.java)
+        if (scheduler.getPendingJob(RETRY_JOB) == null) {
+            val retry = JobInfo.Builder(RETRY_JOB, ComponentName(context, MonitorJob::class.java))
+                .setMinimumLatency(RETRY_DELAY_MS)
+                .setOverrideDeadline(RETRY_DELAY_MS * 2)
+                .build()
+            scheduler.schedule(retry)
+        }
+    }
+
+    fun onServiceStarted(context: Context) {
+        context.getSharedPreferences("overlay", 0).edit().remove(RETRY_COUNT).apply()
+        context.getSystemService(JobScheduler::class.java).cancel(RETRY_JOB)
+        dismiss(context)
     }
 
     fun dismiss(context: Context) = context.getSystemService(NotificationManager::class.java).cancel(ALERT)

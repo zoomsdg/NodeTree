@@ -22,6 +22,10 @@ import kotlin.math.roundToInt
 
 class OverlayMonitorService : Service() {
     private val channelId = "overlay_monitor"
+    // 监测不追求即时响应，降低轮询频率以减少 CPU 唤醒。
+    private val targetPollIntervalMs = 4_000L
+    private val idlePollIntervalMs = 10_000L
+    private val lockedPollIntervalMs = 60_000L
     private val handler = Handler(Looper.getMainLooper())
     private var shownEntries = emptyList<Pair<String, String>>()
     private var bubble: View? = null
@@ -72,7 +76,7 @@ class OverlayMonitorService : Service() {
             }
         }
 
-        fun ensureStarted(context: Context) {
+        fun ensureStarted(context: Context, notifyOnFailure: Boolean = true) {
             if (!OverlayPrefs.enabled(context) || running.value ||
                 !Settings.canDrawOverlays(context) || !usageAllowed(context)) return
             failure.value = null
@@ -82,7 +86,7 @@ class OverlayMonitorService : Service() {
                 failure.value = "启动失败，请检查后台运行限制并重试"
                 record(context, "启动失败 · ${e.javaClass.simpleName}")
                 Log.e("NodeChainOverlay", "Start failed", e)
-                MonitorRecovery.remind(context)
+                if (notifyOnFailure) MonitorRecovery.remind(context)
             }
         }
     }
@@ -101,7 +105,7 @@ class OverlayMonitorService : Service() {
                     getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
                     removeBubble()
                     lastQuery = 0L
-                    handler.postDelayed(this, 3000)
+                    handler.postDelayed(this, lockedPollIntervalMs)
                     return
                 }
                 if (!Settings.canDrawOverlays(service) || !usageAllowed(service)) {
@@ -113,16 +117,16 @@ class OverlayMonitorService : Service() {
                     }
                     removeBubble()
                     if (permissionMisses == 1) record(service, "权限暂不可用，等待复查")
-                    handler.postDelayed(this, 5000)
+                    handler.postDelayed(this, 10_000L)
                     return
                 }
                 val restored = permissionMisses > 0
                 permissionMisses = 0
-                update()
+                val targetActive = update()
                 if (retries > 0 || restored) record(service, "监测已恢复")
                 retries = 0
                 failure.value = null
-                handler.postDelayed(this, 1000)
+                handler.postDelayed(this, if (targetActive) targetPollIntervalMs else idlePollIntervalMs)
             } catch (e: RuntimeException) {
                 if (retries++ == 0) {
                     record(service, "监测异常 · ${e.javaClass.simpleName}，自动重试")
@@ -130,7 +134,7 @@ class OverlayMonitorService : Service() {
                 }
                 removeBubble()
                 failure.value = "监测暂时中断，正在自动重试"
-                handler.postDelayed(this, 5000L * retries.coerceAtMost(6))
+                handler.postDelayed(this, 10_000L * retries.coerceAtMost(6))
             }
         }
     }
@@ -159,7 +163,7 @@ class OverlayMonitorService : Service() {
             return START_NOT_STICKY
         }
         running.value = true
-        MonitorRecovery.dismiss(this)
+        MonitorRecovery.onServiceStarted(this)
         record(this, if (intent == null) "系统重建监测服务" else "应用启动监测服务")
         failure.value = null
         handler.removeCallbacks(check)
@@ -181,7 +185,7 @@ class OverlayMonitorService : Service() {
     private var underlyingApp: String? = null
     private var lastQuery = 0L
 
-    private fun update() {
+    private fun update(): Boolean {
         val targets = OverlayPrefs.targets(this)
         val usage = getSystemService(USAGE_STATS_SERVICE) as UsageStatsManager
         val end = System.currentTimeMillis()
@@ -202,7 +206,9 @@ class OverlayMonitorService : Service() {
         if (underlyingApp == null) underlyingApp = usage.queryUsageStats(
             UsageStatsManager.INTERVAL_DAILY, end - 60_000, end
         ).maxByOrNull { it.lastTimeUsed }?.packageName
-        if (!OverlayRunActivity.visible && underlyingApp in targets) showBubble() else removeBubble()
+        val targetActive = underlyingApp in targets
+        if (!OverlayRunActivity.visible && targetActive) showBubble() else removeBubble()
+        return targetActive
     }
     private fun showBubble() {
         val entries = OverlayPrefs.chainIds(this).mapNotNull { id ->
