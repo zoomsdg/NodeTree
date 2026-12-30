@@ -22,10 +22,13 @@ import kotlin.math.roundToInt
 
 class OverlayMonitorService : Service() {
     private val channelId = "overlay_monitor"
-    // 监测不追求即时响应，降低轮询频率以减少 CPU 唤醒。
-    private val targetPollIntervalMs = 4_000L
-    private val idlePollIntervalMs = 10_000L
-    private val lockedPollIntervalMs = 60_000L
+    private var targets = emptySet<String>()
+    private var ids = emptyList<String>()
+    private var saver = false
+    private var chainSnapshot: List<com.example.nodechain.data.NodeChain>? = null
+    private var entries = emptyList<Pair<String, String>>()
+    private var stableSince = 0L
+    private var verifyAt = 0L
     private val handler = Handler(Looper.getMainLooper())
     private var shownEntries = emptyList<Pair<String, String>>()
     private var bubble: View? = null
@@ -40,7 +43,41 @@ class OverlayMonitorService : Service() {
         // 下次检查前台应用时，按新屏幕可用区域恢复相对位置。
         removeBubble()
     }
+    private val screen = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            handler.removeCallbacks(check)
+            lastQuery = 0L
+            underlyingApp = null
+            verifyAt = 0L
+            if (intent.action == Intent.ACTION_SCREEN_OFF) removeBubble()
+            else handler.post(check)
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+        registerReceiver(screen, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        })
+    }
+
+    private fun reload() {
+        targets = OverlayPrefs.targets(this)
+        ids = OverlayPrefs.chainIds(this)
+        saver = OverlayPrefs.saver(this)
+        chainSnapshot = null
+        verifyAt = 0L
+        handler.removeCallbacks(check)
+        handler.post(check)
+    }
+
     companion object {
+        private var instance: OverlayMonitorService? = null
+        fun refresh() { instance?.reload() }
+
         // 非公开、可被系统忽略的启动提示。荣耀的模式编号依赖固件。
         private const val WINDOW_MODE = "android.activity.windowingMode"
         private const val FREEFORM = 5
@@ -66,6 +103,7 @@ class OverlayMonitorService : Service() {
         fun restoreIfEnabled(context: Context) {
             when {
                 !OverlayPrefs.enabled(context) -> record(context, "恢复检查 · 已主动停用，跳过")
+                !MonitorSchedule.active() -> record(context, "等待监测时段")
                 !Settings.canDrawOverlays(context) -> record(context, "恢复检查 · 缺少悬浮窗权限")
                 !usageAllowed(context) -> record(context, "恢复检查 · 缺少使用情况访问权限")
                 running.value -> record(context, "恢复检查 · 服务已运行")
@@ -77,7 +115,7 @@ class OverlayMonitorService : Service() {
         }
 
         fun ensureStarted(context: Context, notifyOnFailure: Boolean = true) {
-            if (!OverlayPrefs.enabled(context) || running.value ||
+            if (!OverlayPrefs.enabled(context) || !MonitorSchedule.active() || running.value ||
                 !Settings.canDrawOverlays(context) || !usageAllowed(context)) return
             failure.value = null
             try {
@@ -96,7 +134,9 @@ class OverlayMonitorService : Service() {
         private var permissionMisses = 0
         override fun run() {
             val service = this@OverlayMonitorService
-            if (!OverlayPrefs.enabled(service)) {
+            if (!OverlayPrefs.enabled(service) || !MonitorSchedule.active()) {
+                removeBubble()
+                MonitorRecovery.sync(service)
                 stopSelf()
                 return
             }
@@ -105,10 +145,11 @@ class OverlayMonitorService : Service() {
                     getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
                     removeBubble()
                     lastQuery = 0L
-                    handler.postDelayed(this, lockedPollIntervalMs)
+                    verifyAt = 0L
                     return
                 }
-                if (!Settings.canDrawOverlays(service) || !usageAllowed(service)) {
+                val now = SystemClock.elapsedRealtime()
+                if (now >= verifyAt && (!Settings.canDrawOverlays(service) || !usageAllowed(service))) {
                     if (++permissionMisses >= 4) {
                         record(service, "权限持续不可用，停止监测")
                         MonitorRecovery.remind(service, true)
@@ -120,14 +161,21 @@ class OverlayMonitorService : Service() {
                     handler.postDelayed(this, 10_000L)
                     return
                 }
+                if (now >= verifyAt) verifyAt = now + 60_000L
                 val restored = permissionMisses > 0
                 permissionMisses = 0
+                val previous = underlyingApp
+                val reset = lastQuery == 0L
                 val targetActive = update()
+                if (reset || previous != underlyingApp) stableSince = now
                 if (retries > 0 || restored) record(service, "监测已恢复")
                 retries = 0
                 failure.value = null
-                handler.postDelayed(this, if (targetActive) targetPollIntervalMs else idlePollIntervalMs)
+                val interval = MonitorSchedule.pollMs(targetActive, now - stableSince, saver)
+                val remaining = MonitorSchedule.next().toInstant().toEpochMilli() - System.currentTimeMillis()
+                handler.postDelayed(this, minOf(interval, remaining.coerceAtLeast(1L)))
             } catch (e: RuntimeException) {
+                verifyAt = 0L
                 if (retries++ == 0) {
                     record(service, "监测异常 · ${e.javaClass.simpleName}，自动重试")
                     Log.e("NodeChainOverlay", "Monitor failed", e)
@@ -140,7 +188,8 @@ class OverlayMonitorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!OverlayPrefs.enabled(this)) {
+        if (!OverlayPrefs.enabled(this) || !MonitorSchedule.active()) {
+            MonitorRecovery.sync(this)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -166,13 +215,18 @@ class OverlayMonitorService : Service() {
         MonitorRecovery.onServiceStarted(this)
         record(this, if (intent == null) "系统重建监测服务" else "应用启动监测服务")
         failure.value = null
-        handler.removeCallbacks(check)
-        handler.post(check)
+        reload()
         return START_STICKY
     }
 
     override fun onDestroy() {
-        record(this, if (OverlayPrefs.enabled(this)) "服务销毁，开关仍开启" else "已主动停用")
+        instance = null
+        unregisterReceiver(screen)
+        record(this, when {
+            !OverlayPrefs.enabled(this) -> "已主动停用"
+            !MonitorSchedule.active() -> "监测时段结束"
+            else -> "服务销毁，开关仍开启"
+        })
         running.value = false
         handler.removeCallbacks(check)
         removeBubble()
@@ -186,7 +240,6 @@ class OverlayMonitorService : Service() {
     private var lastQuery = 0L
 
     private fun update(): Boolean {
-        val targets = OverlayPrefs.targets(this)
         val usage = getSystemService(USAGE_STATS_SERVICE) as UsageStatsManager
         val end = System.currentTimeMillis()
         // 自由窗口关闭时，下层应用可能一直处于 resumed 状态，不会再发一次事件。
@@ -211,8 +264,12 @@ class OverlayMonitorService : Service() {
         return targetActive
     }
     private fun showBubble() {
-        val entries = OverlayPrefs.chainIds(this).mapNotNull { id ->
-            ChainStore.chain(id)?.let { id to it.title.ifBlank { "未命名节点链" } }
+        val snapshot = ChainStore.chains.value
+        if (chainSnapshot !== snapshot) {
+            entries = ids.mapNotNull { id ->
+                snapshot.firstOrNull { it.id == id }?.let { id to it.title.ifBlank { "未命名节点链" } }
+            }
+            chainSnapshot = snapshot
         }
         if (bubble != null && entries == shownEntries) return
         removeBubble()

@@ -22,14 +22,52 @@ object MonitorRecovery {
     private const val ALERT = 3101
     private const val CHANNEL = "monitor_recovery"
 
+    val scheduled = kotlinx.coroutines.flow.MutableStateFlow(false)
+
+    private fun scheduleBoundary(context: Context, enabled: Boolean) {
+        val alarms = context.getSystemService(AlarmManager::class.java)
+        val event = PendingIntent.getBroadcast(context, 3103,
+            Intent(context, MonitorBootReceiver::class.java), PendingIntent.FLAG_IMMUTABLE)
+        if (!enabled) {
+            alarms.cancel(event)
+            return
+        }
+        // 不主动唤醒休眠设备，唤醒后按当时的本地时间重新判断。
+        val at = MonitorSchedule.next().toInstant().toEpochMilli()
+        if (alarms.canScheduleExactAlarms()) {
+            try {
+                alarms.setExact(AlarmManager.RTC, at, event)
+                return
+            } catch (_: SecurityException) {
+                // 授权可能刚被撤销。
+            }
+        }
+        alarms.set(AlarmManager.RTC, at, event)
+    }
+
     fun sync(context: Context) {
         val scheduler = context.getSystemService(JobScheduler::class.java)
-        if (!OverlayPrefs.enabled(context)) {
-            scheduler.cancel(JOB)
+        val enabled = OverlayPrefs.enabled(context)
+        scheduleBoundary(context, enabled)
+        scheduled.value = enabled && !MonitorSchedule.active()
+        if (!enabled || scheduled.value) {
+            OverlayMonitorService.failure.value = null
             scheduler.cancel(RETRY_JOB)
             context.getSharedPreferences("overlay", 0).edit().remove(RETRY_COUNT).apply()
             dismiss(context)
             context.stopService(Intent(context, OverlayMonitorService::class.java))
+        }
+        if (!enabled) {
+            scheduler.cancel(JOB)
+        } else if (scheduled.value) {
+            // 休息时段撤销每小时自检。闹钟授权被撤销时仍能在下次开始后尝试恢复。
+            val delay = MonitorSchedule.next().toInstant().toEpochMilli() - System.currentTimeMillis()
+            val backup = JobInfo.Builder(JOB, ComponentName(context, MonitorJob::class.java))
+                .setMinimumLatency(delay.coerceAtLeast(0L) + 60_000L)
+                .setPersisted(true).build()
+            if (scheduler.schedule(backup) != JobScheduler.RESULT_SUCCESS) {
+                OverlayMonitorService.record(context, "系统未接受下次监测恢复任务")
+            }
         } else if (scheduler.getPendingJob(JOB)?.intervalMillis != INTERVAL_MS) {
             val job = JobInfo.Builder(JOB, ComponentName(context, MonitorJob::class.java))
                 .setPeriodic(INTERVAL_MS).setPersisted(true).build()
@@ -40,7 +78,7 @@ object MonitorRecovery {
     }
 
     fun check(context: Context, source: String) {
-        if (!OverlayPrefs.enabled(context) || OverlayMonitorService.running.value) return
+        if (!OverlayPrefs.enabled(context) || !MonitorSchedule.active() || OverlayMonitorService.running.value) return
         OverlayMonitorService.record(context, source)
         if (!Settings.canDrawOverlays(context) || !OverlayMonitorService.usageAllowed(context)) {
             remind(context, true)
@@ -82,7 +120,7 @@ object MonitorRecovery {
 
     fun remind(context: Context, permissions: Boolean = false) {
         val manager = context.getSystemService(NotificationManager::class.java)
-        if (!OverlayPrefs.enabled(context) || !manager.areNotificationsEnabled()) return
+        if (!OverlayPrefs.enabled(context) || !MonitorSchedule.active() || !manager.areNotificationsEnabled()) return
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "监测恢复提醒", NotificationManager.IMPORTANCE_DEFAULT))
         val target = if (permissions) MainActivity::class.java else RestoreMonitorActivity::class.java
         val action = PendingIntent.getActivity(context, ALERT, Intent(context, target)
@@ -97,6 +135,7 @@ object MonitorRecovery {
 
 class MonitorJob : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
+        MonitorRecovery.sync(this)
         MonitorRecovery.check(this, "定时自检发现服务未运行")
         return false
     }
@@ -106,7 +145,7 @@ class MonitorJob : JobService() {
 class MonitorBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         MonitorRecovery.sync(context)
-        MonitorRecovery.check(context, if (intent.action == Intent.ACTION_BOOT_COMPLETED) "开机检查" else "更新后检查")
+        MonitorRecovery.check(context, if (intent.action == Intent.ACTION_BOOT_COMPLETED) "开机检查" else "监测时段与配置检查")
     }
 }
 
@@ -116,11 +155,14 @@ class MonitorTile : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         observer?.cancel()
+        MonitorRecovery.scheduled.value = OverlayPrefs.enabled(this) && !MonitorSchedule.active()
         observer = MainScope().launch {
-            OverlayMonitorService.running.collect { active ->
+            kotlinx.coroutines.flow.combine(OverlayMonitorService.running, MonitorRecovery.scheduled) {
+                active, waiting -> active to waiting
+            }.collect { (active, waiting) ->
                 qsTile?.apply {
-                    state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-                    subtitle = if (active) "正在监测" else "未运行"
+                    state = if (active || waiting) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+                    subtitle = if (waiting) "等待监测时段" else if (active) "正在监测" else "未运行"
                     updateTile()
                 }
             }
@@ -137,7 +179,7 @@ class MonitorTile : TileService() {
     }
 
     private fun toggle() {
-        val enable = !OverlayMonitorService.running.value
+        val enable = !(OverlayMonitorService.running.value || MonitorRecovery.scheduled.value)
         val targets = OverlayPrefs.targets(this)
         val ids = OverlayPrefs.chainIds(this)
         if (enable && (targets.isEmpty() || ids.none { ChainStore.chain(it) != null } ||

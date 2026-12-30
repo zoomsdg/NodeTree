@@ -33,8 +33,11 @@ fun OverlaySettingsScreen(onBack: () -> Unit) {
     var savedIds by remember { mutableStateOf(OverlayPrefs.chainIds(context)) }
     var ids by remember { mutableStateOf(savedIds) }
     var enabled by remember { mutableStateOf(OverlayPrefs.enabled(context)) }
+    val waiting by MonitorRecovery.scheduled.collectAsStateWithLifecycle()
+    var exact by remember { mutableStateOf(false) }
+    var saver by remember { mutableStateOf(OverlayPrefs.saver(context)) }
     val running by OverlayMonitorService.running.collectAsStateWithLifecycle()
-    LaunchedEffect(running) { enabled = OverlayPrefs.enabled(context) }
+    LaunchedEffect(running, waiting) { enabled = OverlayPrefs.enabled(context) }
     var notifications by remember { mutableStateOf(false) }
     val requestAlerts = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
@@ -46,6 +49,7 @@ fun OverlaySettingsScreen(onBack: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     LifecycleResumeEffect(Unit) {
         enabled = OverlayPrefs.enabled(context)
+        exact = context.getSystemService(android.app.AlarmManager::class.java).canScheduleExactAlarms()
         notifications = context.getSystemService(android.app.NotificationManager::class.java).areNotificationsEnabled()
         draw = Settings.canDrawOverlays(context)
         usage = OverlayMonitorService.usageAllowed(context)
@@ -98,27 +102,42 @@ fun OverlaySettingsScreen(onBack: () -> Unit) {
                 }
             }
             Text("移除仅影响入口，保留节点链和历史。保存后生效。", style = MaterialTheme.typography.bodySmall)
+            Text("周一至周五 08:00–16:00、20:00–23:00 按手机时间监测。锁屏暂停，解锁后立即检查。")
+            Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text("省电模式", Modifier.weight(1f))
+                Switch(checked = saver, onCheckedChange = { saver = it })
+            }
+            Text(if (saver) "目标软件每 8 秒检查，其他软件最长间隔 30 秒。保存后生效。"
+                else "均衡模式下目标软件每 4 秒检查，其他软件最长间隔 20 秒。")
+            Text("“闹钟和提醒”仅用于按时启动和停止监测。定时切换不会响铃、振动或修改手机闹钟。")
+            if (!exact) {
+                Text("不授权也能使用，监测可能延迟启动。", style = MaterialTheme.typography.bodySmall)
+                TextButton({ settings(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, true) }) {
+                    Text("设置闹钟和提醒权限（可选）")
+                }
+            }
             val ready = draw && usage
             val changed = selectedApps != OverlayPrefs.targets(context) ||
-                ids != savedIds
+                ids != savedIds || saver != OverlayPrefs.saver(context)
             Text(when {
                 !enabled -> "已停用"
                 !ready -> "监测暂停，请补齐下方权限"
+                waiting -> "已启用 · 等待监测时段"
                 failure != null -> failure.orEmpty()
                 running -> "正在监测 · 打开已选软件即可使用入口"
                 else -> "服务尚未运行"
             }, color = MaterialTheme.colorScheme.primary)
             Button(onClick = {
                 enabled = ids.isNotEmpty()
-                OverlayPrefs.save(context, selectedApps, ids, enabled)
+                OverlayPrefs.save(context, selectedApps, ids, enabled, saver)
                 savedIds = ids
                 if (enabled) OverlayMonitorService.ensureStarted(context)
             }, Modifier.fillMaxWidth(), enabled = if (ids.isEmpty()) savedIds.isNotEmpty()
                 else ready && selectedApps.isNotEmpty() && ids.all { id -> chains.any { it.id == id } } &&
-                    (!enabled || !running || changed)) {
+                    (!enabled || (!running && !waiting) || changed)) {
                 Text(when {
                     ids.isEmpty() && savedIds.isNotEmpty() -> "清空入口并停用"
-                    enabled && running -> "保存修改"
+                    enabled && (running || waiting) -> "保存修改"
                     else -> "保存并启用"
                 })
             }
